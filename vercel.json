@@ -1,0 +1,8 @@
+﻿{
+  "version": 2,
+  "functions": {
+    "api/ws.js": {
+      "maxDuration": 300
+    }
+  }
+}
