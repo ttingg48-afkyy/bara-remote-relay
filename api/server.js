@@ -1,233 +1,258 @@
 
 "use strict";
 
-const http = require("http");
-const crypto = require("crypto");
-const { WebSocketServer, WebSocket } = require("ws");
 const { Redis } = require("@upstash/redis");
+const crypto = require("crypto");
 
-const PORT = Number(process.env.PORT || 3000);
+const redis = new Redis({
+  url: process.env.UPSTASH_REDIS_REST_URL,
+  token: process.env.UPSTASH_REDIS_REST_TOKEN
+});
+
+const PREFIX = "bara:room:";
 const ROOM_TTL = 300;
-const MAX_MESSAGE = 64 * 1024;
+const MAX_BODY = 16 * 1024;
 
-const redis = process.env.UPSTASH_REDIS_REST_URL &&
-              process.env.UPSTASH_REDIS_REST_TOKEN
-  ? new Redis({
-      url: process.env.UPSTASH_REDIS_REST_URL,
-      token: process.env.UPSTASH_REDIS_REST_TOKEN
-    })
-  : null;
-
-const rooms = new Map();
-
-const server = http.createServer((req, res) => {
-  if (req.url === "/health") {
-    res.writeHead(200, { "content-type": "application/json" });
-    return res.end(JSON.stringify({
-      service: "BARA REMOTE",
-      status: "online",
-      redis: Boolean(redis)
-    }));
-  }
-
-  res.writeHead(404);
-  res.end("Not found");
-});
-
-const wss = new WebSocketServer({
-  noServer: true,
-  maxPayload: MAX_MESSAGE
-});
-
-server.on("upgrade", (req, socket, head) => {
-  if (req.url !== "/api/server") {
-    socket.destroy();
-    return;
-  }
-
-  wss.handleUpgrade(req, socket, head, ws => {
-    wss.emit("connection", ws, req);
-  });
-});
-
-function send(ws, data) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(data));
-  }
+function response(res, status, data) {
+  res.status(status).json(data);
 }
 
-function newCode() {
+function makeCode() {
   return String(crypto.randomInt(100000, 1000000));
 }
 
-function closeRoom(code) {
-  const room = rooms.get(code);
-  if (!room) return;
-
-  for (const ws of [room.pc, room.phone]) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.close(1000, "Room closed");
-    }
-  }
-
-  rooms.delete(code);
+function getRoomKey(code) {
+  return PREFIX + code;
 }
 
-wss.on("connection", ws => {
-  ws.role = null;
-  ws.room = null;
-  ws.approved = false;
+module.exports = async function handler(req, res) {
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
 
-  send(ws, {
-    type: "connected",
-    service: "BARA REMOTE"
-  });
-
-  ws.on("message", async raw => {
-    try {
-      if (raw.length > MAX_MESSAGE) {
-        ws.close(1009, "Message too large");
-        return;
-      }
-
-      const msg = JSON.parse(raw.toString());
-
-      if (!msg || typeof msg.type !== "string") {
-        return send(ws, { type: "error", message: "Invalid message" });
-      }
-
-      if (msg.type === "create" && msg.role === "pc") {
-        if (ws.role) return;
-
-        let code;
-        do {
-          code = newCode();
-        } while (rooms.has(code));
-
-        rooms.set(code, {
-          pc: ws,
-          phone: null,
-          approved: false,
-          created: Date.now()
-        });
-
-        ws.role = "pc";
-        ws.room = code;
-
-        send(ws, {
-          type: "room_created",
-          room: code,
-          expires_in: ROOM_TTL
-        });
-
-        return;
-      }
-
-      if (msg.type === "join" && msg.role === "phone") {
-        if (ws.role) return;
-
-        const code = String(msg.room || "");
-        if (!/^\d{6}$/.test(code)) {
-          return send(ws, { type: "error", message: "Invalid room code" });
-        }
-
-        const room = rooms.get(code);
-        if (!room || room.phone) {
-          return send(ws, { type: "error", message: "Room unavailable" });
-        }
-
-        room.phone = ws;
-        ws.role = "phone";
-        ws.room = code;
-
-        send(ws, { type: "approval_required", room: code });
-        send(room.pc, { type: "phone_waiting" });
-        return;
-      }
-
-      const room = rooms.get(ws.room);
-      if (!room) {
-        return send(ws, { type: "error", message: "Room expired" });
-      }
-
-      if (msg.type === "approved" && ws.role === "phone") {
-        room.approved = true;
-        send(ws, { type: "approved" });
-        send(room.pc, { type: "approved" });
-        return;
-      }
-
-      if (msg.type === "rejected" && ws.role === "phone") {
-        send(room.pc, { type: "rejected" });
-        send(ws, { type: "rejected" });
-        closeRoom(ws.room);
-        return;
-      }
-
-      if (msg.type === "disconnect") {
-        closeRoom(ws.room);
-        return;
-      }
-
-      if (!room.approved) {
-        return send(ws, {
-          type: "error",
-          message: "Connection not approved"
-        });
-      }
-
-      if (msg.type === "input" && ws.role === "pc") {
-        const event = msg.event;
-        if (!["mouse", "key"].includes(event)) return;
-
-        send(room.phone, {
-          type: "input",
-          event,
-          data: msg.data || {}
-        });
-        return;
-      }
-
-      if (msg.type === "frame" && ws.role === "phone") {
-        if (typeof msg.data !== "string" ||
-            msg.data.length > MAX_MESSAGE / 2) return;
-
-        send(room.pc, {
-          type: "frame",
-          data: msg.data
-        });
-      }
-    } catch {
-      send(ws, { type: "error", message: "Invalid request" });
-    }
-  });
-
-  ws.on("close", () => {
-    const room = rooms.get(ws.room);
-    if (!room) return;
-
-    if (room.pc === ws) {
-      send(room.phone, { type: "pc_disconnected" });
-      rooms.delete(ws.room);
-    } else if (room.phone === ws) {
-      room.phone = null;
-      room.approved = false;
-      send(room.pc, { type: "phone_disconnected" });
-    }
-  });
-});
-
-setInterval(() => {
-  const now = Date.now();
-
-  for (const [code, room] of rooms) {
-    if (now - room.created > ROOM_TTL * 1000) {
-      closeRoom(code);
-    }
+  if (req.method === "OPTIONS") {
+    return res.status(204).end();
   }
-}, 15000);
 
-server.listen(PORT, () => {
-  console.log(`BARA REMOTE listening on ${PORT}`);
-});
+  if (req.method === "GET") {
+    return response(res, 200, {
+      service: "BARA REMOTE RELAY",
+      status: "online",
+      version: "2.0.0",
+      mode: "HTTP API",
+      websocket: false
+    });
+  }
 
+  if (req.method !== "POST") {
+    return response(res, 405, {
+      error: "Method not allowed"
+    });
+  }
+
+  try {
+    const body = req.body || {};
+
+    if (Buffer.byteLength(JSON.stringify(body)) > MAX_BODY) {
+      return response(res, 413, { error: "Payload too large" });
+    }
+
+    const action = body.action;
+
+    // CREATE ROOM
+    if (action === "create") {
+      let code;
+      let key;
+      let exists;
+
+      for (let i = 0; i < 10; i++) {
+        code = makeCode();
+        key = getRoomKey(code);
+        exists = await redis.exists(key);
+
+        if (!exists) break;
+        code = null;
+      }
+
+      if (!code) {
+        return response(res, 503, { error: "Room unavailable" });
+      }
+
+      const pcToken = crypto.randomBytes(24).toString("hex");
+
+      await redis.set(key, {
+        status: "waiting",
+        pcToken,
+        phoneToken: null,
+        messages: [],
+        createdAt: Date.now()
+      }, { ex: ROOM_TTL });
+
+      return response(res, 200, {
+        success: true,
+        room: code,
+        token: pcToken,
+        expiresIn: ROOM_TTL
+      });
+    }
+
+    // JOIN ROOM
+    if (action === "join") {
+      const code = String(body.room || "");
+
+      if (!/^\d{6}$/.test(code)) {
+        return response(res, 400, { error: "Invalid room code" });
+      }
+
+      const key = getRoomKey(code);
+      const room = await redis.get(key);
+
+      if (!room || room.status !== "waiting" || room.phoneToken) {
+        return response(res, 404, { error: "Room unavailable" });
+      }
+
+      const phoneToken = crypto.randomBytes(24).toString("hex");
+
+      room.phoneToken = phoneToken;
+      room.status = "approval_pending";
+
+      await redis.set(key, room, { ex: ROOM_TTL });
+
+      return response(res, 200, {
+        success: true,
+        status: "approval_pending",
+        phoneToken
+      });
+    }
+
+    // APPROVE / REJECT
+    if (action === "approve" || action === "reject") {
+      const code = String(body.room || "");
+      const key = getRoomKey(code);
+      const room = await redis.get(key);
+
+      if (!room || body.token !== room.phoneToken) {
+        return response(res, 403, { error: "Unauthorized" });
+      }
+
+      room.status = action === "approve" ? "approved" : "rejected";
+
+      await redis.set(key, room, { ex: ROOM_TTL });
+
+      return response(res, 200, {
+        success: true,
+        status: room.status
+      });
+    }
+
+    // SEND MESSAGE
+    if (action === "send") {
+      const code = String(body.room || "");
+      const key = getRoomKey(code);
+      const room = await redis.get(key);
+
+      if (!room || room.status !== "approved") {
+        return response(res, 403, { error: "Room not approved" });
+      }
+
+      const authorized =
+        body.token === room.pcToken ||
+        body.token === room.phoneToken;
+
+      if (!authorized) {
+        return response(res, 403, { error: "Unauthorized" });
+      }
+
+      const message = {
+        id: crypto.randomUUID(),
+        from: body.token === room.pcToken ? "pc" : "phone",
+        data: body.data,
+        time: Date.now()
+      };
+
+      room.messages.push(message);
+      room.messages = room.messages.slice(-50);
+
+      await redis.set(key, room, { ex: ROOM_TTL });
+
+      return response(res, 200, {
+        success: true,
+        id: message.id
+      });
+    }
+
+    // POLL MESSAGES
+    if (action === "poll") {
+      const code = String(body.room || "");
+      const key = getRoomKey(code);
+      const room = await redis.get(key);
+
+      if (!room) {
+        return response(res, 404, { error: "Room expired" });
+      }
+
+      const authorized =
+        body.token === room.pcToken ||
+        body.token === room.phoneToken;
+
+      if (!authorized) {
+        return response(res, 403, { error: "Unauthorized" });
+      }
+
+      const role = body.token === room.pcToken ? "pc" : "phone";
+
+      const messages = room.messages.filter(
+        message => message.from !== role
+      );
+
+      room.messages = room.messages.filter(
+        message => message.from === role
+      );
+
+      await redis.set(key, room, { ex: ROOM_TTL });
+
+      return response(res, 200, {
+        success: true,
+        status: room.status,
+        messages
+      });
+    }
+
+    // DISCONNECT
+    if (action === "disconnect") {
+      const code = String(body.room || "");
+      const key = getRoomKey(code);
+      const room = await redis.get(key);
+
+      if (!room) {
+        return response(res, 404, { error: "Room not found" });
+      }
+
+      if (
+        body.token !== room.pcToken &&
+        body.token !== room.phoneToken
+      ) {
+        return response(res, 403, { error: "Unauthorized" });
+      }
+
+      await redis.del(key);
+
+      return response(res, 200, {
+        success: true,
+        status: "disconnected"
+      });
+    }
+
+    return response(res, 400, {
+      error: "Unknown action"
+    });
+
+  } catch (error) {
+    console.error("BARA REMOTE:", error);
+
+    return response(res, 500, {
+      error: "Internal server error"
+    });
+  }
+};
