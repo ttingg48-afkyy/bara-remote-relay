@@ -1,9 +1,4 @@
 
 {
-  "version": 2,
-  "functions": {
-    "api/server.js": {
-      "runtime": "@vercel/node"
-    }
-  }
+  "version": 2
 }
