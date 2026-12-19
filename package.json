@@ -2,7 +2,7 @@
   "name": "bara-remote-relay",
   "version": "1.0.0",
   "private": true,
-  "description": "BARA REMOTE WebSocket Relay Server",
+  "description": "BARA REMOTEWebSocket Relay Server",
   "main": "api/ws.js",
   "scripts": {
     "start": "node api/ws.js"
