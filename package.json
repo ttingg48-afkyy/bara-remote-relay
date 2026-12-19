@@ -1,11 +1,12 @@
+
 {
   "name": "bara-remote-relay",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "BARA REMOTE WebSocket Relay Server",
-  "main": "api/ws.js",
+  "description": "BARA REMOTE Relay",
+  "main": "api/server.js",
   "scripts": {
-    "start": "node api/ws.js"
+    "start": "node api/server.js"
   },
   "dependencies": {
     "@upstash/redis": "^1.35.0",
