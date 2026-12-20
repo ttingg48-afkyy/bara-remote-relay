@@ -1,16 +1,12 @@
 
 {
   "name": "bara-remote-relay",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
-  "description": "BARA REMOTE Relay",
+  "description": "BARA REMOTE Relay API",
   "main": "api/server.js",
-  "scripts": {
-    "start": "node api/server.js"
-  },
   "dependencies": {
-    "@upstash/redis": "^1.35.0",
-    "ws": "^8.18.0"
+    "@upstash/redis": "^1.35.0"
   },
   "engines": {
     "node": ">=20"
